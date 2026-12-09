@@ -1,0 +1,6 @@
+python-dotenv
+openpyxl
+requests
+pathlib
+os
+time
