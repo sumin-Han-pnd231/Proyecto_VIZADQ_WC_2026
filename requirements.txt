@@ -1,0 +1,11 @@
+pandas
+numpy
+openpyxl
+streamlit
+plotly
+matplotlib
+requests
+sys
+subprocess
+seaborn
+re
