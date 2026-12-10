@@ -390,3 +390,235 @@ plt.savefig(chart_teams_path, dpi=300)
 plt.show()
 
 print(f"\nGráficos guardados en:\n - {chart_b5_path}\n - {chart_teams_path}")
+
+
+#############################################################
+########### API OPENSTREETMAP ###############################
+#############################################################
+import time
+import requests
+import pandas as pd
+from pathlib import Path
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+import matplotlib.pyplot as plt
+
+repo_root = Path(__file__).resolve().parent.parent
+processed_dir = repo_root / "datos" / "procesado"
+output_dir = Path(__file__).resolve().parent
+processed_dir.mkdir(parents=True, exist_ok=True)
+
+
+# 1. Crear sesión HTTP cumpliendo con la política de Nominatim (User-Agent obligatorio)
+def create_osm_session():
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": "Proyecto_VIZADQ_WC_2026_AcademicProject/1.0 (contact: kpleyend231@gmail.com)"
+    })
+    retry_strategy = Retry(
+        total=3,
+        backoff_factor=2,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=["GET"]
+    )
+    adapter = HTTPAdapter(max_retries=retry_strategy)
+    session.mount("https://", adapter)
+    return session
+
+
+def geocode_stadium(session, stadium_name, city_or_country=""):
+    url = "https://nominatim.openstreetmap.org/search"
+    queries_to_try = []
+
+    #Extrer nombre comercial de los estadioos que tienen paréntesis (ej: "Estadio Azteca (Ciudad de México)")
+    if "(" in stadium_name and ")" in stadium_name:
+        inside_parens = stadium_name.split("(")[1].split(")")[0].strip()
+        if city_or_country:
+            queries_to_try.append(f"{inside_parens}, {city_or_country}")
+        queries_to_try.append(inside_parens)
+    
+    if city_or_country:
+        queries_to_try.append(f"{stadium_name}, {city_or_country}")
+    queries_to_try.append(stadium_name)
+
+    for query in queries_to_try:
+        time.sleep(1.2)  #Maximo 1 petición por segundo
+        params = {
+            "q": query,
+            "format": "jsonv2",
+            "limit": 1,
+            "countrycodes": "us,ca,mx"  #Restringir búsqueda a Norteamérica
+        }
+        response = session.get(url, params=params, timeout=15)
+        response.raise_for_status()
+        results = response.json()
+
+        if len(results) > 0:
+            best_match = results[0]
+            return {
+                "latitud": float(best_match["lat"]),
+                "longitud": float(best_match["lon"]),
+                "osm_display_name": best_match.get("display_name", ""),
+                "query_usada": query
+            }
+
+    return {"latitud": None, "longitud": None, "osm_display_name": "No encontrado", "query_usada": queries_to_try[0]}
+
+
+if __name__ == "__main__":
+    #Ajustar el nombre del fichero/columna según el Excel generado en el Bloque 1
+    input_excel = processed_dir / "partidosWC26.xlsx"
+    df_partidos = pd.read_excel(input_excel)
+
+    #Extraer lista única de estadios (y ciudad/sede si existe la columna)
+    stadium_col = "estadio"  # Cambiar si la columna se llama 'sede' o 'nombre_estadio'
+    for candidate in ["estadio", "sede", "nombre_estadio"]:
+        if candidate in df_partidos.columns:
+            stadium_col = candidate
+            break
+
+if "goles_totales" not in df_partidos.columns:
+    if "marcador_local" in df_partidos.columns and "marcador_visitante" in df_partidos.columns:
+        df_partidos["goles_totales"] = df_partidos["marcador_local"].fillna(0) + df_partidos["marcador_visitante"].fillna(0)
+    else:
+        raise KeyError(f"No se encontraron columnas de goles en {df_partidos.columns.tolist()}")
+
+#Obtener coordenadas desde caché o consultar OpenStreetMap Nominatim
+coords_excel = processed_dir / "estadios_coordenadas.xlsx"
+
+if coords_excel.exists():
+    print(f"Cargando coordenadas cacheadas desde {coords_excel.name}...")
+    df_estadios = pd.read_excel(coords_excel)
+    missing_mask = df_estadios["latitud"].isna()
+
+    if missing_mask.any():
+        print(f"Reintentando geocodificación para {missing_mask.sum()} estadios faltantes...")
+        session = create_osm_session()
+        venue_info = {}
+        for v_row in df_partidos[["estadio", "ciudad_partido", "pais_partido"]].dropna(subset=["estadio"]).drop_duplicates(subset=["estadio"]).itertuples():
+            venue_info[v_row.estadio] = f"{v_row.ciudad_partido}, {v_row.pais_partido}"
+
+        for idx, row in df_estadios[missing_mask].iterrows():
+            estadio_actual = row["estadio"]
+            ubicacion = venue_info.get(estadio_actual, "")
+            geo = geocode_stadium(session, estadio_actual, ubicacion)
+            print(f" - {estadio_actual} -> ({geo['latitud']}, {geo['longitud']})")
+            df_estadios.at[idx, "latitud"] = geo["latitud"]
+            df_estadios.at[idx, "longitud"] = geo["longitud"]
+            df_estadios.at[idx, "osm_display_name"] = geo["osm_display_name"]
+
+        df_estadios.to_excel(coords_excel, index=False)
+else:
+    unique_stadiums = df_partidos[stadium_col].dropna().unique()
+    session = create_osm_session()
+    stadium_records = []
+
+    print(f"Geocodificando {len(unique_stadiums)} estadios del Mundial 2026 con OpenStreetMap...")
+    for estadio in unique_stadiums:
+        geo = geocode_stadium(session, estadio)
+        print(f" - {estadio}: ({geo['latitud']}, {geo['longitud']})")
+        stadium_records.append({
+            stadium_col: estadio,
+            "latitud": geo["latitud"],
+            "longitud": geo["longitud"],
+            "osm_display_name": geo["osm_display_name"]
+        })
+
+    df_estadios = pd.DataFrame(stadium_records)
+    df_estadios.to_excel(coords_excel, index=False)
+    print(f"Coordenadas guardadas en: {coords_excel}")
+
+#Cruzar partidos con coordenadas y agregar métricas por estadio
+df_merged = pd.merge(df_partidos, df_estadios, on=stadium_col, how="left")
+df_agg = (
+    df_merged.groupby([stadium_col, "latitud", "longitud"], as_index=False)
+    .agg(
+        partidos_jugados=(stadium_col, "count"),
+        goles_marcados=("goles_totales", "sum")
+    )
+)
+df_agg["goles_por_partido"] = (df_agg["goles_marcados"] / df_agg["partidos_jugados"]).round(2)
+df_agg = df_agg.sort_values(by=["goles_marcados", "partidos_jugados"], ascending=[True, True])
+
+print("\nRESUMEN POR ESTADIO (OPENSTREETMAP)")
+print(df_agg.sort_values(by="goles_marcados", ascending=False).to_string(index=False))
+
+# Verificar si algún estadio quedó sin coordenadas
+missing_coords = df_estadios[df_estadios["latitud"].isna()]
+if len(missing_coords) > 0:
+    print("\nATENCIÓN: Estadios sin coordenadas encontradas:")
+    print(missing_coords[stadium_col].tolist())
+
+# 4. Generar Mapa Interactivo con OpenStreetMap (Plotly)
+import plotly.express as px
+
+df_valid_map = df_agg.dropna(subset=["latitud", "longitud"]).copy()
+df_valid_map["estadio_corto"] = df_valid_map[stadium_col].str.replace(" Stadium", "", regex=False)
+
+fig_map = px.scatter_map(
+    df_valid_map,
+    lat="latitud",
+    lon="longitud",
+    size="partidos_jugados",
+    color="goles_marcados",
+    hover_name=stadium_col,
+    text="estadio_corto",
+    hover_data={
+        "latitud": ":.4f",
+        "longitud": ":.4f",
+        "partidos_jugados": True,
+        "goles_marcados": True,
+        "goles_por_partido": True,
+        "estadio_corto": False
+    },
+    size_max=34,
+    zoom=3.0,
+    center={"lat": 36.5, "lon": -97.5},
+    color_continuous_scale="YlOrRd",
+    map_style="open-street-map",
+    labels={
+        "partidos_jugados": "Partidos jugados",
+        "goles_marcados": "Goles marcados",
+        "goles_por_partido": "Goles / partido"
+    },
+    title="Distribución Geográfica de Sedes — Mundial FIFA 2026 (OpenStreetMap)"
+)
+
+fig_map.update_traces(textposition="top center", textfont=dict(size=10, color="black"))
+fig_map.update_layout(margin={"r": 0, "t": 50, "l": 0, "b": 0}, height=680)
+
+html_map_path = output_dir / "ejercicio5_mapa_interactivo.html"
+fig_map.write_html(html_map_path)
+fig_map.show()
+print(f"Mapa interactivo OpenStreetMap guardado en: {html_map_path}")
+
+fig_bar, ax_bar = plt.subplots(figsize=(11, 7))
+
+bars = ax_bar.barh(
+    df_agg[stadium_col],
+    df_agg["goles_marcados"],
+    color="#2874a6",
+    edgecolor="black",
+    height=0.68
+)
+ax_bar.set_title("Goles Totales y Partidos Jugados por Estadio (Mundial 2026)", fontweight="bold", fontsize=12)
+ax_bar.set_xlabel("Goles marcados", fontsize=10)
+ax_bar.set_xlim(0, df_agg["goles_marcados"].max() + 9)
+ax_bar.grid(axis="x", linestyle="--", alpha=0.4)
+
+for bar, row in zip(bars, df_agg.itertuples()):
+    w = bar.get_width()
+    ax_bar.text(
+        w + 0.4,
+        bar.get_y() + bar.get_height() / 2,
+        f"{int(w)} goles ({int(row.partidos_jugados)} part. | {row.goles_por_partido:.2f}/p)",
+        va="center",
+        fontsize=8.5,
+        fontweight="bold"
+    )
+
+plt.tight_layout()
+bar_output_path = output_dir / "ejercicio5_goles_estadios.png"
+plt.savefig(bar_output_path, dpi=300)
+plt.show()
+print(f"\nGráfico de barras guardado en: {bar_output_path}")
